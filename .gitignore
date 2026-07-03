@@ -1,0 +1,24 @@
+# Maven build output
+target/
+
+# IntelliJ IDEA
+.idea/
+*.iml
+*.iws
+*.ipr
+
+# Compiled class files
+*.class
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+
+# VS Code:
+# Kept in the repo by default so shared launch/task configs can be committed.
+# If you store per-developer local settings here (e.g. absolute paths, secrets),
+# uncomment the next line to exclude the whole folder instead.
+# .vscode/
