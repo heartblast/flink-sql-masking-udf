@@ -17,6 +17,8 @@ package io.github.heartblast.flink.masking.udf;
 
 import io.github.heartblast.flink.masking.MaskingPolicy;
 import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
+import java.util.HexFormat;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import org.apache.flink.table.functions.FunctionContext;
@@ -45,13 +47,30 @@ import org.apache.flink.table.functions.ScalarFunction;
  * }</pre>
  *
  * Stateless with respect to input; the configured key is immutable after {@code open}.
+ * The engine is cached per instance and per thread, so the class stays thread-safe.
  */
 public class HashSensitiveFunction extends ScalarFunction {
 
     private static final String HMAC_ALGORITHM = "HmacSHA256";
 
-    /** Configured key material; {@code null} until a non-empty secret is supplied. */
-    private transient byte[] secretKey;
+    /** Lower-case hex, byte-identical to the previous {@code Character.forDigit} loop. */
+    private static final HexFormat HEX = HexFormat.of();
+
+    /**
+     * Per-instance, per-thread HMAC engine. {@code Mac.getInstance} walks the JCA provider
+     * list and reflectively constructs the SPI, and {@code init} recomputes the ipad/opad
+     * key schedule; doing both per row dominated the cost of hashing a short identifier.
+     * {@code Mac.doFinal} resets itself back to the post-init state, so one engine can be
+     * reused for every row.
+     *
+     * <p><b>Must not be static:</b> two instances opened with different secrets would then
+     * share one engine and emit digests under the wrong key.
+     *
+     * <p><b>Must be transient:</b> {@link ScalarFunction} is serialized to the cluster and
+     * neither {@link Mac} nor {@link ThreadLocal} is {@code Serializable}; {@link #open} on
+     * the task side rebuilds it.
+     */
+    private transient ThreadLocal<Mac> macTl;
 
     /** Required no-arg constructor for the Flink runtime. */
     public HashSensitiveFunction() {
@@ -69,10 +88,32 @@ public class HashSensitiveFunction extends ScalarFunction {
 
     private void applySecret(String secret) {
         if (secret == null || secret.isEmpty()) {
-            secretKey = null;
-        } else {
-            secretKey = secret.getBytes(StandardCharsets.UTF_8);
+            macTl = null;
+            return;
         }
+        final byte[] key = secret.getBytes(StandardCharsets.UTF_8);
+        try {
+            newMac(key);
+        } catch (GeneralSecurityException e) {
+            // WHY not rethrow: today this failure surfaces per row inside eval, which
+            // returns null. Throwing from open() would kill the job instead, changing
+            // behaviour. Fail closed the same way and never surface the key or the input.
+            macTl = null;
+            return;
+        }
+        macTl = ThreadLocal.withInitial(() -> {
+            try {
+                return newMac(key);
+            } catch (GeneralSecurityException e) {
+                return null;
+            }
+        });
+    }
+
+    private static Mac newMac(byte[] key) throws GeneralSecurityException {
+        Mac mac = Mac.getInstance(HMAC_ALGORITHM);
+        mac.init(new SecretKeySpec(key, HMAC_ALGORITHM));
+        return mac;
     }
 
     public String eval(String input) {
@@ -82,28 +123,36 @@ public class HashSensitiveFunction extends ScalarFunction {
         if (input.isEmpty()) {
             return "";
         }
-        if (secretKey == null) {
+        ThreadLocal<Mac> tl = macTl;
+        if (tl == null) {
             // No key configured: refuse to emit an unkeyed (guessable) hash of PII.
             return null;
         }
+        Mac mac = tl.get();
+        if (mac == null) {
+            return null;
+        }
         try {
-            // Mac is not thread-safe, so a fresh instance is created per call.
-            Mac mac = Mac.getInstance(HMAC_ALGORITHM);
-            mac.init(new SecretKeySpec(secretKey, HMAC_ALGORITHM));
-            byte[] digest = mac.doFinal(input.getBytes(StandardCharsets.UTF_8));
-            return toHex(digest);
+            return HEX.formatHex(mac.doFinal(input.getBytes(StandardCharsets.UTF_8)));
         } catch (Exception e) {
-            // Defensive: never include the raw input in the failure path.
+            // WHY reset: doFinal() only self-resets on the success path. A partially fed
+            // engine would silently poison the next row's digest. Never include the raw
+            // input or key material in the failure path.
+            try {
+                mac.reset();
+            } catch (RuntimeException ignored) {
+                // Engine is unusable; the next row will fail the same way and return null.
+            }
             return null;
         }
     }
 
-    private static String toHex(byte[] bytes) {
-        StringBuilder sb = new StringBuilder(bytes.length * 2);
-        for (byte b : bytes) {
-            sb.append(Character.forDigit((b >> 4) & 0xF, 16));
-            sb.append(Character.forDigit(b & 0xF, 16));
+    @Override
+    public void close() {
+        if (macTl != null) {
+            // Drop the key schedule from the task thread's ThreadLocalMap.
+            macTl.remove();
+            macTl = null;
         }
-        return sb.toString();
     }
 }

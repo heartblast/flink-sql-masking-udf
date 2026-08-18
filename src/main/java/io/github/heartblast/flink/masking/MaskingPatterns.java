@@ -22,9 +22,25 @@ import java.util.regex.Pattern;
  *
  * <p>All patterns are compiled once as {@code static final} (per-call compilation
  * would be a hot-path allocation in a streaming job) and are free of nested,
- * unbounded quantifiers to avoid catastrophic backtracking. Numeric patterns use
- * {@code (?<![0-9])}/{@code (?![0-9])} boundaries so they do not fire inside a
- * longer digit run, which reduces false positives.
+ * unbounded quantifiers to avoid catastrophic backtracking. Numeric patterns keep a
+ * "previous character is not a digit" boundary so they do not fire inside a longer
+ * digit run, which reduces false positives.
+ *
+ * <p><b>Why the numeric patterns consume their first character before asserting.</b>
+ * The obvious spelling is a leading {@code (?<![0-9])}. That makes the compiled root a
+ * lookbehind node, so {@code find()} pays a save/restore of the lookbehind bound plus a
+ * nested match at <em>every</em> offset of the row before it ever looks at the character
+ * in front of it. Consuming the first character first and then asserting over a
+ * two-character window expresses the same constraint -- the just-consumed character pins
+ * the second window character, so {@code (?<![0-9][0-9])} after one digit reduces to
+ * "the character before it is not a digit" -- while letting a plain character-class
+ * comparison reject non-matching offsets. At offset 0 a two-character lookbehind cannot
+ * be satisfied and therefore passes, which is what the one-character form does there too.
+ * Group numbers and group spans are unchanged; {@code PatternSpanEquivalenceTest} proves
+ * this mechanically against the frozen originals.
+ *
+ * <p><b>Any edit here must be re-checked against {@link MaskingUtils#prescan(String)}</b>,
+ * whose gates encode a necessary condition for each of these patterns.
  */
 public final class MaskingPatterns {
 
@@ -37,7 +53,7 @@ public final class MaskingPatterns {
      * date-validated in code to cut false positives.
      */
     public static final Pattern RRN =
-            Pattern.compile("(?<![0-9])(\\d{6})([- ]?)(\\d{7})(?![0-9])");
+            Pattern.compile("(\\d(?<![0-9][0-9])\\d{5})([- ]?)(\\d{7})(?![0-9])");
 
     /**
      * Korean mobile number: 01[0/1/6/7/8/9] prefix, 3-4 middle digits, 4 trailing
@@ -45,7 +61,7 @@ public final class MaskingPatterns {
      * Groups: 1=prefix, 2=sep, 3=middle, 4=sep, 5=last4.
      */
     public static final Pattern MOBILE =
-            Pattern.compile("(?<![0-9])(01[016789])([- ]?)(\\d{3,4})([- ]?)(\\d{4})(?![0-9])");
+            Pattern.compile("(0(?<![0-9]0)1[016789])([- ]?)(\\d{3,4})([- ]?)(\\d{4})(?![0-9])");
 
     /**
      * Deliberately simple, linear-time email matcher. Not RFC-5322 complete; it is
@@ -59,7 +75,7 @@ public final class MaskingPatterns {
      * separators. No trailing separator is captured.
      */
     public static final Pattern CARD =
-            Pattern.compile("(?<![0-9])(\\d(?:[ -]?\\d){12,18})(?![0-9])");
+            Pattern.compile("(\\d(?<![0-9][0-9])(?:[ -]?\\d){12,18})(?![0-9])");
 
     /**
      * Account-number candidate: 10-14 digits optionally grouped by '-'/space.
@@ -67,12 +83,12 @@ public final class MaskingPatterns {
      * false-positive rate (see README).
      */
     public static final Pattern ACCOUNT =
-            Pattern.compile("(?<![0-9])(\\d(?:[ -]?\\d){9,13})(?![0-9])");
+            Pattern.compile("(\\d(?<![0-9][0-9])(?:[ -]?\\d){9,13})(?![0-9])");
 
     /**
      * IPv4 dotted-quad. Octet range (0-255) is validated in code; IPv6 is out of
      * scope for this version (see README / TODO).
      */
     public static final Pattern IPV4 =
-            Pattern.compile("(?<![0-9.])(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})(?![0-9.])");
+            Pattern.compile("(\\d(?<![0-9.][0-9])\\d{0,2})\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})(?![0-9.])");
 }

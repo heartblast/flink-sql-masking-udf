@@ -36,8 +36,24 @@ thing to understand before editing:
   `maskEmail`, `maskCardNo`, `maskAccountNo`, `maskIp`) plus `maskAll`. **All rules
   live here.** Each UDF's `eval` just delegates.
 - `MaskingPatterns` — all `static final Pattern` regexes (compiled once).
-- `MaskingUtils` — mechanics: `maskDigits(keepStart, keepEnd)`, `maskAllDigits`,
-  `isLuhnValid`, `countDigits`.
+- `MaskingUtils` — mechanics: `prescan`/`looseRun`/`hasAt`/`hasMobilePrefix`/`dotQuads`,
+  `appendMaskedDigits` (offset sink used by the maskers), `maskDigits(keepStart, keepEnd)`,
+  `maskAllDigits`, `isLuhnValid`, `countDigits`, `isEmailLocalChar`.
+
+**Hot-path structure (read before editing a masker or a pattern):** each type has a
+public `maskX` that checks `null`/empty and then a `MaskingUtils.prescan` gate, plus a
+package-private `maskXUnchecked` core. `maskAll` runs the pre-scan **once** and calls the
+cores directly. The cores splice by offset (`sb.append(input, from, to)`) instead of
+`Matcher.appendReplacement`, and return the input unchanged when `find()` fails.
+
+**`prescan` gates are a necessary condition for each pattern, so they are coupled to
+`MaskingPatterns` and `MaskingPolicy`.** Widen a pattern without widening the gate and
+masking silently stops firing while every output test still passes. `maskAll` computes its
+gates from the original input and relies on every stage being monotone in those signals —
+the argument, including why `EMAIL_MASK` must stay a non-empty barrier free of digits,
+`.` and `@`, is in `maskAll`'s javadoc. `MaskingGatePropertyTest` checks the coupling
+mechanically; `SensitiveMaskerDifferentialTest` and `PatternSpanEquivalenceTest` compare
+against the frozen `ReferenceMasker`/`ReferencePatterns` oracle in test scope.
 - `MaskingPolicy` — tunable constants (mask char, keep-lengths, `CARD_REQUIRE_LUHN`,
   `HMAC_SECRET_PARAM`).
 - `udf/*Function` — 8 `ScalarFunction` classes; SQL names in `sql/register-functions.sql`.
